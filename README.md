@@ -32,6 +32,43 @@ One recipient per line, no header. Lines starting with `#` are ignored.
 - Addresses must be ss58 Bittensor coldkeys (starting with `5…`). Invalid addresses are skipped and logged.
 - Duplicate addresses abort the run. Merge them first.
 
+## Pre-production checklist
+
+**These scripts have not been run against a live chain.** Parts of them are guesses based on the SDK docs. Tick every item before a real run.
+
+### Unverified in the code (must check)
+- [ ] `python vanta_airdrop.py --schema` prints the `transfer_stake` schema (i.e. `bt.intents.list_tools()` returns something the search can read)
+- [ ] The `FIELD` names in `vanta_airdrop.py` match that schema exactly (`destination_coldkey_ss58`, `hotkey_ss58`, `origin_netuid`, `destination_netuid`, `amount_alpha` are guesses)
+- [ ] `bt.TransferStake` is the real SDK class name (used for dry-run `sub.plan()`)
+- [ ] `amount_alpha` as a string (e.g. `"12.5"`) is accepted and interpreted as alpha, not rao
+- [ ] `bt.Subtensor(network, policy=...)` accepts the network as the first positional argument
+- [ ] Bash only: `btcli tx transfer_stake --help` flag names match the `CMD` array (`--origin-netuid`, `--destination-netuid`, `--amount` are guesses)
+
+### Wallet and funds
+- [ ] `VALIDATOR_HOTKEY` is the hotkey your SN8 stake is actually on (`btcli query` your stake)
+- [ ] SN8 stake on that hotkey ≥ CSV total (plus margin)
+- [ ] The stake is **unlocked** (recipients can reject locked alpha)
+- [ ] Coldkey has free TAO for fees: roughly per-tx fee (from the dry-run plan) × number of recipients
+- [ ] `BT_WALLET_PASSWORD` works unattended, and the run doesn't hang on a password prompt
+
+### Test before the full list
+- [ ] Dry run completes for the whole CSV, with no `ERROR` rows and sensible fees in the plans
+- [ ] Live run to **one address you control** succeeds, and the stake appears on SN8 under that coldkey on an explorer
+- [ ] Re-running the same one-line CSV **skips** it (the resume logic works)
+- [ ] Ideally: a full run on testnet (`BT_NETWORK=test`) with a small list
+
+### Your list
+- [ ] Every address is ss58 (`5…`). No `0x`/EVM addresses
+- [ ] No duplicates (the script aborts if there are any)
+- [ ] Amounts are in alpha units, not TAO or rao
+- [ ] `--max-total` is set to the exact total you intend to send
+
+### During and after the run
+- [ ] Keep the machine awake and online, and don't run two copies at once (no locking between runs)
+- [ ] Review every `FAIL` and `ERROR` row afterwards
+- [ ] For `ERROR` rows: check on an explorer whether it landed **before** deleting the row to retry
+- [ ] Keep `airdrop_log.csv` as your record of payouts
+
 ## Setup
 
 ```bash
