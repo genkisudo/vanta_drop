@@ -1,150 +1,220 @@
 # vanta_drop
 
-Automated airdrop of **$VANTA (Bittensor Subnet 8 alpha)** to a list of addresses.
-One `transfer_stake` transaction per recipient, run without anyone at the keyboard, and safe to re-run.
+Production-grade airdrop tool for distributing **$VANTA (Bittensor Subnet 8 alpha)** from a CSV list to hundreds of Bittensor wallets, built on the **Bittensor v11 SDK**.
 
-> $VANTA is SN8's alpha, so it exists as **stake** on a validator hotkey. An airdrop here means
-> transferring stake ownership to the recipients' coldkeys. Each recipient receives SN8 alpha
-> staked to the same validator hotkey.
+> **How $VANTA transfers work on Bittensor:**
+> $VANTA is Subnet 8's alpha token, so it exists on-chain as **stake** delegated to a validator hotkey.
+> Airdropping $VANTA uses `SubtensorModule.transfer_stake` (`bt.TransferStake`), which transfers stake
+> **ownership** from your coldkey to each recipient's coldkey while keeping it staked on the same validator
+> hotkey. Recipients do not need to hold TAO to receive stake.
 
-## Files
+---
 
-| File | What it is |
+## Repository Contents
+
+| File | Description |
 |---|---|
-| `vanta_airdrop.py` | **Recommended.** Uses the Bittensor Python SDK: typed results, stable error codes, and an SN8-only policy guardrail. |
-| `vanta_airdrop.sh` | Simpler `btcli` loop. Same idea, but less robust error handling. |
+| `vanta_airdrop.py` | **Primary production script.** Uses Bittensor v11 (`bt.Subtensor`, `bt.TransferStake`, `bt.Batch`, `bt.Policy`) with full upfront validation, on-chain preflight checks, typed live confirmation, chunked batching with 1-by-1 fallback, and an `fsync`'d resumable CSV log. |
+| `vanta_airdrop.sh` | Lightweight `btcli tx transfer-stake` Bash alternative for simple 1-by-1 runs. |
+| `tests/test_vanta_airdrop.py` | Unit and integration test suite covering SS58 checksums, CSV parsing, fat-finger guardrails, preflight checks, batch fallback, double-send protection, lockfiles, and the Bash script. |
+
+---
 
 ## Requirements
 
-- Python 3.10–3.14 with `bittensor` v11 (`pip install bittensor` — includes both the SDK and `btcli`)
-- A coldkey wallet holding **unlocked** SN8 stake on a validator hotkey (with small dust/fee headroom above the CSV total)
-- Some free TAO in the coldkey for transaction fees
+- **Python 3.10–3.14**
+- **`bittensor` v11** (single unified package that includes both the Python SDK and `btcli`):
+  ```bash
+  python3 -m venv .venv
+  source .venv/bin/activate
+  pip install bittensor
+  ```
+- A funded Bittensor coldkey holding:
+  1. **Unlocked SN8 ($VANTA) stake** on a validator hotkey, strictly greater than your CSV total (Bittensor runtime v431+ `transfer_stake` is strict and no longer shrinks oversize amounts after alpha-paid fees — leave a small dust margin).
+  2. **Free TAO** in the coldkey for transaction fees (~`0.000403 τ` per 1-by-1 transfer on `finney`, plus existential deposit margin).
 
-## recipients.csv
+---
 
-One recipient per line, no header. Blank lines and lines starting with `#` are ignored.
+## Recipient CSV Format
 
+`vanta_airdrop.py` accepts flexible exports from Excel, Google Sheets, or hand-edited files:
+
+- **Columns:** Column 1 = recipient SS58 coldkey, Column 2 = amount in **alpha** (not TAO or rao). Extra columns (e.g. `note`, `user_id`) are ignored.
+- **Header row:** Optional — automatically detected and skipped.
+- **Formatting:** UTF-8 (with or without BOM), CRLF or LF line endings, blank lines, and `#` comment lines are handled cleanly.
+
+Example `recipients.csv`:
+```csv
+address,amount_alpha,note
+5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty,12.5,early contributor
+5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy,3,community reward
 ```
-5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty,12.5
-5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy,3
-```
 
-- Addresses must be valid Bittensor SS58 coldkeys (prefix `42`, starting with `5…`, valid Blake2b checksum). Invalid addresses are skipped and logged.
-- Duplicate addresses or non-positive/malformed amounts abort the run before any transaction is sent.
+- Every address must be a valid Bittensor SS58 coldkey (network prefix `42`, starting with `5…`, valid Blake2b checksum). `0x`/EVM addresses are not supported.
+- Amounts must be strictly positive, finite decimals with at most **9 decimal places** (`1 α = 1e9 rao`).
 
-## Pre-production checklist
+---
 
-**Always test on testnet or with a single address you control before a real run.**
+## Safety & Anti-Fat-Finger Guardrails
 
-### Verify against your installed SDK/CLI
-- [ ] `python vanta_airdrop.py --schema` prints the `transfer_stake` schema and confirms `dest_coldkey_ss58`, `hotkey_ss58`, `origin_netuid`, `dest_netuid`, `amount_alpha`
-- [ ] Bash only: `btcli tx transfer-stake --help` confirms `--dest` vs `--dest-coldkey` in the `CMD` array
+Every safeguard runs **before** a single transaction is signed:
 
-### Wallet and funds
-- [ ] `VALIDATOR_HOTKEY` is the hotkey your SN8 stake is actually on
-- [ ] SN8 stake on that hotkey is strictly greater than CSV total (v431+ `transfer_stake` is strict and does not shrink oversize amounts after alpha-paid fees — leave dust/margin)
-- [ ] The stake is **unlocked** (recipients reject locked alpha by default with `AccountRejectsLockedAlpha`)
-- [ ] Coldkey has free TAO for fees: roughly per-tx fee (from the dry-run plan) × number of recipients
-- [ ] `BT_WALLET_PASSWORD` works unattended, and the run doesn't hang on a password prompt
+1. **Blake2b SS58 checksum verification:** Catches single-character address typos (not just length/prefix) and aborts upfront unless `--skip-invalid` is explicitly passed.
+2. **Duplicate, self, and hotkey protection:** Aborts if any recipient address appears more than once, matches your sender coldkey, or matches `VALIDATOR_HOTKEY`.
+3. **Mandatory `--max-total` in `--live` mode:** You must explicitly pass the total alpha cap on the command line so you can never accidentally run the wrong CSV.
+4. **Per-recipient bounds (`--max-per-recipient` / `--min-per-recipient`):** Catches extra-zero or missing-zero fat-fingers (e.g. `10000` instead of `100`).
+5. **On-chain preflight check:** Queries `finney` (or `BT_NETWORK`) before starting to confirm:
+   - SN8 stake on `VALIDATOR_HOTKEY` is strictly greater than remaining total alpha.
+   - Unlocked SN8 alpha covers the remaining total (recipients reject locked alpha by default with `AccountRejectsLockedAlpha`).
+   - Free TAO covers the live-probed total transaction fees + safety margin.
+6. **SDK `bt.Policy` hard-bound:** Connection is pinned to `bt.Policy(allowed_netuids=[8], max_fee_tao=...)` so it cannot touch any other subnet or exceed the per-extrinsic TAO fee cap.
+7. **Distribution summary & typed confirmation gate:** Before `--live` submits anything, the script prints the network, sender, hotkey, recipient counts, total/min/median/max alpha, **Top 5 largest payouts**, and estimated TAO fees, and requires typing:
+   ```text
+   SEND <total> VANTA TO <count> WALLETS
+   ```
+   (Pass `--yes` only for automated/unattended runs.)
+8. **Double-send & concurrency protection:**
+   - Every payout is logged with `flush()` + `os.fsync()`.
+   - An `fcntl.flock` `.lock` file prevents two instances from running against the same log simultaneously.
+   - `OK` and `ERROR` rows are **never** auto-retried on re-run.
+   - In `--batch-size N` mode, a clean on-chain `Utility.batch_all` revert safely falls back 1-by-1 (since zero recipients were paid), whereas an unexpected network/RPC exception logs `ERROR` for the whole chunk **without** falling back so nothing can ever be double-sent.
 
-### Test before the full list
-- [ ] Dry run completes for the whole CSV, with no `FAIL` rows and sensible fees in the plans
-- [ ] Live run to **one address you control** succeeds, and the stake appears on SN8 under that coldkey on an explorer
-- [ ] Re-running the same one-line CSV **skips** it (the resume logic works)
-- [ ] Ideally: a full run on testnet (`BT_NETWORK=test`) with a small list
+---
 
-### Your list
-- [ ] Every address is valid SS58 (`5…`). No `0x`/EVM addresses
-- [ ] No duplicates (the script aborts if there are any)
-- [ ] Amounts are in alpha units, not TAO or rao
-- [ ] `--max-total` is set to the exact total you intend to send
+## Production Runbook
 
-### During and after the run
-- [ ] Keep the machine awake and online (a `.lock` file prevents two concurrent runs on the same log)
-- [ ] Review every `FAIL` and `ERROR` row afterwards
-- [ ] For `ERROR` rows: check on an explorer whether it landed **before** deleting the row to retry
-- [ ] Keep the log CSV (`<recipients>_log.csv`) as your record of payouts
-
-## Setup
+### 1. Configure Environment
 
 ```bash
-export BT_WALLET=my_coldkey              # coldkey wallet name
-export VALIDATOR_HOTKEY=5H...            # hotkey your SN8 stake is on
-export BT_WALLET_PASSWORD=...            # if the coldkey is encrypted
-export BT_NETWORK=finney                 # optional, default finney
+export BT_WALLET=my_coldkey              # coldkey wallet name in ~/.bittensor/wallets/
+export VALIDATOR_HOTKEY=5FeN...          # validator hotkey holding your SN8 stake
+export BT_NETWORK=finney                 # finney (mainnet) or test (testnet)
+# If your coldkey is encrypted and you want unattended signing:
+# read -s -p "Wallet password: " BT_WALLET_PASSWORD && export BT_WALLET_PASSWORD && echo
 ```
 
-## Step 1: verify the schema (optional sanity check)
+*(Tip: use `read -s` instead of `export BT_WALLET_PASSWORD=...` so your password stays out of shell history.)*
+
+### 2. Optional Schema Sanity Check
 
 ```bash
 python vanta_airdrop.py --schema
 ```
 
-## Step 2: dry run
+### 3. Dry Run (No Funds Moved)
+
+Always run a dry run on the full CSV first. This validates every row, runs the on-chain preflight check, prints the summary & top-5 payouts, and previews every transaction via `sub.plan()`:
 
 ```bash
-python vanta_airdrop.py recipients.csv --max-total 1000
+python vanta_airdrop.py recipients.csv \
+  --max-total 1000 \
+  --max-per-recipient 50
 ```
 
-This runs an on-chain preflight check (SN8 stake, lock floor, free TAO) and calls `sub.plan()` for each recipient without submitting anything.
+Verify:
+- `failed=0` and sensible fees in the plans.
+- The **Top payouts** list looks right (no accidental extra zeros).
 
-## Step 3: test with one address
+### 4. Single-Address Canary Test
 
-Put a single address you control in a CSV, run it with `--live`, and confirm the stake shows up on SN8.
-
-## Step 4: live run
+Put one address you control into `canary.csv` with a small amount (e.g. `0.01`) and run `--live`:
 
 ```bash
-python vanta_airdrop.py recipients.csv --live --max-total 1000
+python vanta_airdrop.py canary.csv --live --max-total 0.02 --max-per-recipient 0.02
 ```
 
-Options:
+Confirm the stake arrives on SN8 on an explorer (link is printed and logged), then re-run the same command to confirm it prints `skipped=1`.
 
-| Flag | Default | Purpose |
+### 5. Full Live Run (Hundreds of Wallets)
+
+**Option A — 1-by-1 (default, simplest):**
+```bash
+python vanta_airdrop.py recipients.csv \
+  --live \
+  --max-total 1000 \
+  --max-per-recipient 50
+```
+
+**Option B — Chunked Batching (recommended for 100+ wallets):**
+```bash
+python vanta_airdrop.py recipients.csv \
+  --live \
+  --max-total 1000 \
+  --max-per-recipient 50 \
+  --batch-size 15
+```
+
+| Recipients | 1-by-1 (`--batch-size 1`, ~14s/tx) | Batched (`--batch-size 15`, ~14s/batch) |
 |---|---|---|
-| `--live` | off | Actually sign and submit |
-| `--max-total N` | none | Abort if the CSV sums to more than N alpha |
-| `--max-fee-tao T` | 0.05 | Per-tx `bt.Policy` fee ceiling in TAO |
-| `--delay S` | 2.0 | Seconds between transactions |
-| `--log PATH` | `<csv>_log.csv` | Path to the resumable payout log |
+| 100 | ~23 min | ~1.5 min |
+| 300 | ~70 min | ~5 min |
+| 1,000 | ~4 hrs | ~16 min |
+
+> If a batch reverts atomically on-chain (for example, because 1 of the 15 recipients enabled `set-reject-staking-hotkey-growth`), the script automatically falls back to sending that chunk 1-by-1 so the other 14 still succeed.
+
+### 6. Handling Re-Runs, `FAIL`, and `ERROR` Rows
+
+Every run writes to `<csv_stem>_log.csv` (or `--log PATH`) with columns:
+`address,amount,status,timestamp,detail`
+
+| Status | Meaning | On Re-Run |
+|---|---|---|
+| `OK` | Confirmed on-chain (includes extrinsic ID + explorer URL) | **Skipped** |
+| `FAIL` | Rejected on-chain or by `Policy` (no funds moved) | **Retried** |
+| `ERROR` | Exception during live submission — **tx may have landed** | **Skipped** — check on an explorer first; only delete the `ERROR` row if confirmed NOT landed |
+| `INVALID` | Bad SS58 checksum (only logged with `--skip-invalid`) | Fix in CSV |
+| `DRYRUN` | Planned only (`sub.plan()`) | Ignored by live runs |
+
+To retry any `FAIL` rows (e.g. after a transient RPC error or rate limit), simply re-run the exact same command. Keep `<csv_stem>_log.csv` as your permanent payout audit record.
+
+---
+
+## CLI Options Reference
+
+| Flag | Default | Description |
+|---|---|---|
+| `csv` | *(required)* | Path to recipients CSV |
+| `--live` | off | Sign and submit real transactions (default is dry-run) |
+| `--yes` | off | Skip interactive typed confirmation in `--live` mode |
+| `--max-total N` | none | Abort if CSV total exceeds `N` alpha (**required with `--live`**) |
+| `--max-per-recipient M` | none | Abort if any single recipient exceeds `M` alpha |
+| `--min-per-recipient M` | none | Abort if any single recipient is below `M` alpha |
+| `--batch-size N` | `1` | Recipients per atomic `bt.Batch` extrinsic (`1`–`50`) |
+| `--delay S` | `2.0` | Seconds to sleep between submissions |
+| `--max-fee-tao T` | `0.05` | Per-extrinsic `bt.Policy` fee cap in TAO |
+| `--log PATH` | `<csv>_log.csv` | Custom path for the resumable log CSV |
+| `--skip-invalid` | off | Log & skip invalid SS58 rows instead of aborting upfront |
 | `--skip-preflight` | off | Skip on-chain stake/lock/TAO preflight check |
-| `--schema` | | Print the `transfer_stake` schema and exit |
+| `--schema` | off | Print the live `transfer_stake` intent schema and exit |
 
-## The log and re-runs
+---
 
-Every result is appended to `<csv_stem>_log.csv` (or `--log PATH`) as `address,amount,status,timestamp,detail`.
+## Running Tests
 
-| Status | Meaning | On re-run |
-|---|---|---|
-| `OK` | Sent, with extrinsic ID and explorer link | Skipped |
-| `FAIL` | Chain or policy rejected it (error code + remediation) | Retried |
-| `ERROR` | Exception in live mode. **The transaction may have landed** | Skipped. Check on an explorer, delete the row to retry |
-| `INVALID` | Failed SS58 checksum check | Retried (fix the CSV) |
-| `DRYRUN` | Planned only | Ignored |
-
-The run stops automatically on `INSUFFICIENT_BALANCE` and backs off on `RATE_LIMITED`.
-
-## Safety notes
-
-- The connection uses `bt.Policy(allowed_netuids=[8], max_fee_tao=...)`, so it cannot touch other subnets or exceed the per-tx fee ceiling.
-- `Policy` caps **TAO** spend/fees, not alpha. Use `--max-total` to cap the alpha sent.
-- Recipients who enabled `set-reject-staking-hotkey-growth` (or if you send locked alpha without their opt-in via `set-reject-locked-alpha`) may refuse the transfer. Those show up as `FAIL`.
-- `0x` / EVM addresses are not supported. They need a different path (`btcli evm`).
-- Keep `BT_WALLET_PASSWORD` out of shell history and committed files.
-
-## Atomic alternative
-
-The chain also has `utility.batch` (`bt.Batch` / `btcli tx batch`), which sends many intents in one all-or-nothing transaction. These scripts deliberately send one transaction per recipient instead, so a single bad address doesn't block everyone else.
-
-## Bash version
+The test suite uses Python's standard `unittest` (no extra dependencies required):
 
 ```bash
-VALIDATOR_HOTKEY=5H... BT_WALLET=my_coldkey ./vanta_airdrop.sh recipients.csv                        # dry run
-LIVE=1 MAX_TOTAL=1000 VALIDATOR_HOTKEY=5H... BT_WALLET=my_coldkey ./vanta_airdrop.sh recipients.csv  # live
+python3 -m unittest discover -s tests -v
 ```
 
-Check `btcli tx transfer-stake --help` first to confirm `--dest` vs `--dest-coldkey` in its `CMD` array.
+---
+
+## Bash Alternative (`vanta_airdrop.sh`)
+
+For simple 1-by-1 sends using `btcli tx transfer-stake`:
+
+```bash
+# Dry run
+VALIDATOR_HOTKEY=5FeN... BT_WALLET=my_coldkey ./vanta_airdrop.sh recipients.csv
+
+# Live run with total cap
+LIVE=1 MAX_TOTAL=1000 VALIDATOR_HOTKEY=5FeN... BT_WALLET=my_coldkey ./vanta_airdrop.sh recipients.csv
+```
+
+For production airdrops of hundreds of wallets, **`vanta_airdrop.py` is strongly recommended** over the Bash script because it provides Blake2b SS58 checksums, on-chain preflight checks, typed confirmation, `bt.Policy` guardrails, and chunked batching.
+
+---
 
 ## Disclaimer
 
-Unaudited scripts that move real funds. Dry-run first, test with one address, and use at your own risk.
+This tool moves real funds on Bittensor. Always dry-run first, test with a single canary wallet you control, verify the Top-5 payouts summary, and use at your own risk.

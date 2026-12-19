@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
 """
-Automated SN8 ($VANTA) alpha airdrop using the Bittensor v11 SDK.
-One transfer-stake transaction per recipient. Resumable via a CSV log.
+Production SN8 ($VANTA) alpha airdrop tool using the Bittensor v11 SDK.
+
+Features:
+- 1-by-1 transfer_stake by default, or chunked bt.Batch (--batch-size N) with safe 1-by-1 fallback
+- Flexible CSV loader (optional header, extra ignored columns, UTF-8 BOM, Excel/Sheets CRLF)
+- Strict upfront validation: Blake2b SS58 checksums, no duplicates, no self/hotkey transfers,
+  positive finite amounts (<= 9 decimals), --max-total, --max-per-recipient, --min-per-recipient
+- On-chain preflight: verifies SN8 stake (> total for v431+ dust headroom), unlocked alpha,
+  and free TAO vs live-estimated total fees
+- Distribution summary (min/median/max/top-5) + typed confirmation gate in --live mode
+- Resumable fsync'd CSV log with fcntl.flock concurrency lock and strict double-send protection
 
 Usage:
-  python vanta_airdrop.py --schema                      # print transfer_stake schema, then exit
-  python vanta_airdrop.py recipients.csv                # dry run: sub.plan() only, nothing sent
-  python vanta_airdrop.py recipients.csv --live         # sign and submit
-
-recipients.csv: one "ss58_coldkey,amount_alpha" per line, no header.
+  python vanta_airdrop.py --schema
+  python vanta_airdrop.py recipients.csv
+  python vanta_airdrop.py recipients.csv --live --max-total 1000 --max-per-recipient 50
+  python vanta_airdrop.py recipients.csv --live --max-total 1000 --batch-size 15
 
 Env:
   BT_WALLET            coldkey wallet name (required)
@@ -27,13 +35,27 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Iterable, List, Optional, Sequence, Set, Tuple
 
 import bittensor as bt
 
 NETUID = 8
+MAX_ALPHA_DECIMALS = 9  # 1 alpha = 1e9 rao
+TAO_FEE_MARGIN = Decimal("0.0005")  # existential deposit + fee fluctuation cushion
 SS58_PREFIX = b"SS58PRE"
 BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 BASE58_MAP = {ch: i for i, ch in enumerate(BASE58_ALPHABET)}
+LOG_HEADER = ["address", "amount", "status", "timestamp", "detail"]
+
+HEADER_ADDRESS_HINTS = {
+    "address", "addr", "coldkey", "coldkey_ss58", "dest", "dest_coldkey",
+    "dest_coldkey_ss58", "destination", "wallet", "recipient", "ss58", "account",
+}
+HEADER_AMOUNT_HINTS = {
+    "amount", "amount_alpha", "alpha", "vanta", "tokens", "value", "payout", "qty", "quantity",
+}
+
+RecipientRow = Tuple[str, str, Decimal]
 
 
 def is_valid_ss58(addr: str, expected_prefix: int = 42) -> bool:
@@ -56,19 +78,60 @@ def is_valid_ss58(addr: str, expected_prefix: int = 42) -> bool:
     return data[-2:] == checksum
 
 
-def print_schema():
-    for t in bt.intents.list_tools():
-        s = json.dumps(t, default=str)
-        if "transfer_stake" in s or "TransferStake" in s:
-            print(json.dumps(t, indent=2, default=str))
-            return
-    sys.exit("transfer_stake not found in bt.intents.list_tools()")
+def _looks_like_header(col0: str, col1: str) -> bool:
+    c0 = col0.strip().lower()
+    c1 = col1.strip().lower()
+    if c0 in HEADER_ADDRESS_HINTS or c1 in HEADER_AMOUNT_HINTS:
+        return True
+    if not is_valid_ss58(col0.strip()):
+        try:
+            Decimal(col1.strip())
+            return False
+        except InvalidOperation:
+            return True
+    return False
 
 
-def load_recipients(csv_path: str):
-    """Parse recipients.csv, validating row shape, positive finite amounts, and uniqueness."""
-    rows = []
-    with open(csv_path, newline="") as f:
+def parse_positive_decimal(raw: str, label: str) -> Decimal:
+    try:
+        val = Decimal(raw)
+    except InvalidOperation:
+        sys.exit(f"Invalid {label}: {raw!r}")
+    if not val.is_finite() or val <= 0:
+        sys.exit(f"{label} must be a finite number > 0, got: {raw!r}")
+    exp = val.as_tuple().exponent
+    if isinstance(exp, int) and -exp > MAX_ALPHA_DECIMALS:
+        sys.exit(
+            f"{label} {raw!r} has more than {MAX_ALPHA_DECIMALS} decimal places "
+            "(1 alpha = 1e9 rao)."
+        )
+    return val
+
+
+def load_recipients(
+    csv_path: str,
+    *,
+    skip_invalid: bool = False,
+    max_per_recipient: Optional[Decimal] = None,
+    min_per_recipient: Optional[Decimal] = None,
+    forbidden_addresses: Optional[Set[str]] = None,
+) -> Tuple[List[RecipientRow], List[Tuple[int, str, str]]]:
+    """
+    Parse recipients CSV with support for UTF-8 BOM, CRLF, optional header row,
+    and extra ignored columns.
+
+    Returns (valid_rows, invalid_address_rows).
+    Aborts immediately on malformed rows, invalid amounts, duplicates, forbidden addresses,
+    or invalid SS58 addresses (unless skip_invalid=True).
+    """
+    rows: List[RecipientRow] = []
+    invalid_rows: List[Tuple[int, str, str]] = []
+    seen: Set[str] = set()
+    dups: Set[str] = set()
+    forbidden = forbidden_addresses or set()
+    first_data_row = True
+
+    with open(csv_path, encoding="utf-8-sig", newline="") as f:
         for lineno, r in enumerate(csv.reader(f), start=1):
             if not r or not any(cell.strip() for cell in r):
                 continue
@@ -76,49 +139,83 @@ def load_recipients(csv_path: str):
             if first.startswith("#"):
                 continue
             if len(r) < 2:
-                sys.exit(f"{csv_path}:{lineno}: expected 'address,amount', got {r!r}")
-            addr, raw_amt = first, r[1].strip()
-            try:
-                amt = Decimal(raw_amt)
-            except InvalidOperation:
-                sys.exit(
-                    f"{csv_path}:{lineno}: invalid amount {raw_amt!r} "
-                    "(remove header row if present)"
-                )
-            if not amt.is_finite() or amt <= 0:
-                sys.exit(f"{csv_path}:{lineno}: amount must be > 0, got {raw_amt!r}")
-            rows.append((addr, raw_amt, amt))
+                sys.exit(f"{csv_path}:{lineno}: expected at least 'address,amount', got {r!r}")
 
-    seen, dups = set(), set()
-    for addr, _, _ in rows:
-        (dups if addr in seen else seen).add(addr)
+            raw_amt = r[1].strip()
+            if first_data_row:
+                first_data_row = False
+                if _looks_like_header(first, raw_amt):
+                    print(f"Skipping header row (line {lineno}): {first},{raw_amt}")
+                    continue
+
+            amt = parse_positive_decimal(raw_amt, f"{csv_path}:{lineno} amount")
+
+            if max_per_recipient is not None and amt > max_per_recipient:
+                sys.exit(
+                    f"{csv_path}:{lineno}: amount {amt} for {first} exceeds "
+                    f"--max-per-recipient {max_per_recipient}"
+                )
+            if min_per_recipient is not None and amt < min_per_recipient:
+                sys.exit(
+                    f"{csv_path}:{lineno}: amount {amt} for {first} is below "
+                    f"--min-per-recipient {min_per_recipient}"
+                )
+
+            if not is_valid_ss58(first):
+                if skip_invalid:
+                    invalid_rows.append((lineno, first, raw_amt))
+                    continue
+                sys.exit(
+                    f"{csv_path}:{lineno}: invalid Bittensor SS58 address {first!r} "
+                    "(fix the CSV or pass --skip-invalid)"
+                )
+
+            if first in forbidden:
+                sys.exit(
+                    f"{csv_path}:{lineno}: recipient {first} matches sender coldkey or "
+                    "validator hotkey; aborting to prevent accidental self-transfer."
+                )
+
+            if first in seen:
+                dups.add(first)
+            seen.add(first)
+            rows.append((first, raw_amt, amt))
+
     if dups:
         sys.exit(f"Duplicate addresses in CSV (merge them first): {sorted(dups)}")
-    return rows
+    if not rows and not invalid_rows:
+        sys.exit(f"No recipient rows found in {csv_path}.")
+    return rows, invalid_rows
 
 
-def already_sent(log_path: str):
-    done = set()
+def already_sent(log_path: str) -> Set[str]:
+    done: Set[str] = set()
     if os.path.exists(log_path):
-        with open(log_path, newline="") as f:
+        with open(log_path, encoding="utf-8", newline="") as f:
             for row in csv.reader(f):
+                if not row or row[0] == LOG_HEADER[0]:
+                    continue
                 # OK = sent. ERROR = outcome unknown (may have landed): never auto-retry.
                 if len(row) >= 3 and row[2] in ("OK", "ERROR"):
                     done.add(row[0])
     return done
 
 
-def log_row(log_path: str, addr: str, amount: str, status: str, detail: str = ""):
-    with open(log_path, "a", newline="") as f:
-        csv.writer(f).writerow(
-            [addr, amount, status, datetime.now(timezone.utc).isoformat(), detail]
-        )
+def log_row(log_path: str, addr: str, amount: str, status: str, detail: str = "") -> None:
+    write_header = not os.path.exists(log_path) or os.path.getsize(log_path) == 0
+    with open(log_path, "a", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        if write_header:
+            w.writerow(LOG_HEADER)
+        w.writerow([addr, amount, status, datetime.now(timezone.utc).isoformat(), detail])
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def acquire_lock(log_path: str):
     """Prevent concurrent runs against the same log file."""
     lock_path = f"{log_path}.lock"
-    lock_file = open(lock_path, "w")
+    lock_file = open(lock_path, "w", encoding="utf-8")
     try:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -129,17 +226,88 @@ def acquire_lock(log_path: str):
     return lock_file
 
 
-def preflight_check(sub, wallet, hotkey: str, remaining_total: Decimal, remaining_count: int):
-    """Verify SN8 stake, unlocked alpha, and free TAO before submitting transactions."""
-    if remaining_count == 0:
-        return
+def chunked(items: Sequence[RecipientRow], size: int) -> Iterable[Sequence[RecipientRow]]:
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+def format_decimal(d: Decimal) -> str:
+    """Format Decimal cleanly without trailing zeros or scientific notation."""
+    norm = d.normalize()
+    s = format(norm, "f")
+    return s if "." not in s else s.rstrip("0").rstrip(".")
+
+
+def compute_stats(rows: Sequence[RecipientRow]):
+    amounts = sorted(amt for _, _, amt in rows)
+    total = sum(amounts, Decimal("0"))
+    n = len(amounts)
+    median = amounts[n // 2] if n % 2 == 1 else (amounts[n // 2 - 1] + amounts[n // 2]) / 2
+    top5 = sorted(rows, key=lambda r: r[2], reverse=True)[:5]
+    return {
+        "count": n,
+        "total": total,
+        "min": amounts[0],
+        "median": median,
+        "max": amounts[-1],
+        "top5": top5,
+    }
+
+
+def make_intent(addr: str, raw_amt: str, hotkey: str):
+    return bt.TransferStake(
+        dest_coldkey_ss58=addr,
+        hotkey_ss58=hotkey,
+        origin_netuid=NETUID,
+        dest_netuid=NETUID,
+        amount_alpha=raw_amt,
+    )
+
+
+def plan_violations(plan) -> List[str]:
+    violations = getattr(plan, "violations", None)
+    if violations:
+        return [str(v) for v in violations]
+    if getattr(plan, "policy_ok", True) is False or getattr(plan, "allowed", True) is False:
+        return [str(plan)]
+    return []
+
+
+def result_detail(res) -> str:
+    return " ".join(
+        str(x)
+        for x in (
+            getattr(res, "extrinsic_id", None),
+            getattr(res, "explorer_url", None),
+        )
+        if x
+    )
+
+
+def preflight_check(
+    sub,
+    wallet,
+    hotkey: str,
+    remaining_rows: Sequence[RecipientRow],
+    batch_size: int,
+) -> Optional[Decimal]:
+    """
+    Verify SN8 stake, unlocked alpha, and free TAO against estimated total fees.
+    Returns estimated total TAO fee (or None if fee probe failed).
+    """
+    if not remaining_rows:
+        return Decimal("0")
+
+    remaining_total = sum((amt for _, _, amt in remaining_rows), Decimal("0"))
+
     try:
         stake = sub.staking.get(wallet, hotkey, NETUID)
         stake_alpha = Decimal(str(stake.alpha))
         free_tao = Decimal(str(sub.balances.get(wallet).tao))
     except Exception as e:
-        print(f"WARN preflight read skipped ({e}); verify balances manually before --live.")
-        return
+        sys.exit(
+            f"Preflight chain read failed ({e}). Fix connectivity or pass --skip-preflight."
+        )
 
     locked_alpha = Decimal("0")
     try:
@@ -150,11 +318,33 @@ def preflight_check(sub, wallet, hotkey: str, remaining_total: Decimal, remainin
         pass
 
     unlocked_alpha = max(Decimal("0"), stake_alpha - locked_alpha)
+
+    # Probe live fee with a single sub.plan() call (read-only)
+    est_total_fee: Optional[Decimal] = None
+    try:
+        sample_chunk = remaining_rows[:batch_size]
+        sample_intents = [make_intent(a, raw, hotkey) for a, raw, _ in sample_chunk]
+        probe_intent = sample_intents[0] if len(sample_intents) == 1 else bt.Batch(intents=sample_intents)
+        probe_plan = sub.plan(probe_intent, wallet)
+        violations = plan_violations(probe_plan)
+        if violations:
+            sys.exit(f"Preflight plan rejected by Policy: {violations}")
+        fee_obj = getattr(probe_plan, "fee", None)
+        if fee_obj is not None and hasattr(fee_obj, "tao"):
+            fee_per_tx = Decimal(str(fee_obj.tao))
+            num_txs = (len(remaining_rows) + batch_size - 1) // batch_size
+            est_total_fee = fee_per_tx * num_txs
+    except SystemExit:
+        raise
+    except Exception as e:
+        print(f"WARN fee probe skipped ({e}); continuing preflight.")
+
+    fee_str = f"~{format_decimal(est_total_fee)} TAO" if est_total_fee is not None else "unknown"
     print(
         f"Preflight: SN8 stake={stake_alpha} alpha (locked={locked_alpha}, "
-        f"unlocked={unlocked_alpha}), free TAO={free_tao}, "
-        f"remaining={remaining_total} alpha across {remaining_count} recipients"
+        f"unlocked={unlocked_alpha}), free TAO={free_tao}, est fees={fee_str}"
     )
+
     # v431+: transfer_stake is strict and no longer shrinks oversize amounts after alpha-paid fees;
     # require strictly greater than remaining_total to leave dust/fee headroom.
     if stake_alpha <= remaining_total:
@@ -169,30 +359,281 @@ def preflight_check(sub, wallet, hotkey: str, remaining_total: Decimal, remainin
         )
     if free_tao <= 0:
         sys.exit("Coldkey has 0 free TAO for transaction fees.")
+    if est_total_fee is not None and free_tao < est_total_fee + TAO_FEE_MARGIN:
+        sys.exit(
+            f"Insufficient free TAO for fees: have {free_tao} TAO, "
+            f"estimated fees {est_total_fee} TAO + {TAO_FEE_MARGIN} TAO safety margin."
+        )
+    return est_total_fee
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Automated SN8 ($VANTA) alpha airdrop.")
-    ap.add_argument("csv", nargs="?", help="Path to recipients.csv")
+def print_summary(
+    *,
+    network: str,
+    wallet_name: str,
+    sender_ss58: Optional[str],
+    hotkey: str,
+    total_rows: int,
+    already_done: int,
+    invalid_count: int,
+    remaining_rows: Sequence[RecipientRow],
+    batch_size: int,
+    est_fee: Optional[Decimal],
+    live: bool,
+    log_path: str,
+) -> None:
+    print("\n" + "=" * 68)
+    print(f"  VANTA (SN8) AIRDROP SUMMARY  [{'LIVE' if live else 'DRY-RUN'}]")
+    print("=" * 68)
+    print(f"  Network:          {network}")
+    print(f"  Sender wallet:    {wallet_name}" + (f" ({sender_ss58})" if sender_ss58 else ""))
+    print(f"  Validator hotkey: {hotkey}")
+    print(f"  Log file:         {log_path}")
+    mode_desc = "1-by-1" if batch_size == 1 else f"batch of {batch_size} (with 1-by-1 fallback)"
+    print(f"  Submission mode:  {mode_desc}")
+    print(
+        f"  Recipients:       {len(remaining_rows)} remaining "
+        f"(total={total_rows}, already_sent={already_done}, invalid={invalid_count})"
+    )
+    if remaining_rows:
+        stats = compute_stats(remaining_rows)
+        print(f"  Remaining total:  {format_decimal(stats['total'])} alpha (SN8 $VANTA)")
+        print(
+            f"  Per-recipient:    min={format_decimal(stats['min'])}  "
+            f"median={format_decimal(stats['median'])}  max={format_decimal(stats['max'])}"
+        )
+        if est_fee is not None:
+            print(f"  Est. TAO fees:    ~{format_decimal(est_fee)} TAO")
+        print("  Top payouts:")
+        for addr, raw_amt, _ in stats["top5"]:
+            print(f"    - {addr}  {raw_amt} alpha")
+    print("=" * 68 + "\n")
+
+
+def confirm_live_run(remaining_rows: Sequence[RecipientRow], auto_yes: bool) -> None:
+    if not remaining_rows:
+        return
+    if auto_yes:
+        return
+    if not sys.stdin.isatty():
+        sys.exit(
+            "Refusing to run --live non-interactively without --yes. "
+            "Run interactively to confirm or pass --yes."
+        )
+    remaining_total = sum((amt for _, _, amt in remaining_rows), Decimal("0"))
+    expected = f"SEND {format_decimal(remaining_total)} VANTA TO {len(remaining_rows)} WALLETS"
+    print("Type the exact phrase below to submit live transactions (or Ctrl-C to cancel):")
+    print(f"  {expected}")
+    try:
+        typed = input("> ").strip()
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("\nAborted.")
+    if typed != expected:
+        sys.exit(f"Confirmation did not match ({typed!r} != {expected!r}). Aborted.")
+
+
+def print_schema() -> None:
+    for t in bt.intents.list_tools():
+        s = json.dumps(t, default=str)
+        if "transfer_stake" in s or "TransferStake" in s:
+            print(json.dumps(t, indent=2, default=str))
+            return
+    sys.exit("transfer_stake not found in bt.intents.list_tools()")
+
+
+def send_single(
+    sub,
+    wallet,
+    hotkey: str,
+    row: RecipientRow,
+    *,
+    live: bool,
+    log_path: str,
+    done: Set[str],
+    delay: float,
+) -> Tuple[int, int, bool]:
+    """Execute or plan a single recipient. Returns (ok_delta, fail_delta, stop_run)."""
+    addr, raw_amt, _ = row
+    intent = make_intent(addr, raw_amt, hotkey)
+    try:
+        if not live:
+            plan = sub.plan(intent, wallet)
+            violations = plan_violations(plan)
+            if violations:
+                print(f"PLAN REJECTED {addr} {raw_amt}: {violations}")
+                log_row(log_path, addr, raw_amt, "FAIL", f"policy: {violations}"[:500])
+                return 0, 1, False
+            fee = getattr(plan, "fee", "")
+            print(f"PLAN {addr} {raw_amt}  fee={fee}")
+            log_row(log_path, addr, raw_amt, "DRYRUN", str(plan)[:500])
+            return 1, 0, False
+
+        res = sub.execute(intent, wallet)
+        if res.success:
+            detail = result_detail(res)
+            print(f"OK   {addr} {raw_amt}  {detail}")
+            log_row(log_path, addr, raw_amt, "OK", detail)
+            done.add(addr)
+            return 1, 0, False
+
+        err = getattr(res, "error", None)
+        code = getattr(err, "code", None)
+        remediation = getattr(err, "remediation", str(err))
+        print(f"FAIL {addr} {raw_amt}  {code}: {remediation}")
+        log_row(log_path, addr, raw_amt, "FAIL", f"{code}: {remediation}")
+        if code == bt.ErrorCode.INSUFFICIENT_BALANCE:
+            print("Out of balance; stopping.")
+            return 0, 1, True
+        if code == bt.ErrorCode.RATE_LIMITED:
+            time.sleep(delay * 5)
+        return 0, 1, False
+    except Exception as e:
+        # In live mode the tx may have been submitted before the exception
+        # (e.g. connection drop). Logged as ERROR and NOT retried on re-run;
+        # check the address on an explorer, then delete its ERROR row to retry.
+        status = "ERROR" if live else "FAIL"
+        note = "  -> CHECK MANUALLY before retrying" if live else ""
+        print(f"ERR  {addr} {raw_amt}  {e}{note}")
+        log_row(log_path, addr, raw_amt, status, str(e)[:500])
+        if live:
+            done.add(addr)
+        return 0, 1, False
+
+
+def send_chunk(
+    sub,
+    wallet,
+    hotkey: str,
+    chunk: Sequence[RecipientRow],
+    *,
+    live: bool,
+    log_path: str,
+    done: Set[str],
+    delay: float,
+) -> Tuple[int, int, bool]:
+    """Execute or plan a batch of recipients; falls back 1-by-1 only on clean atomic revert."""
+    if len(chunk) == 1:
+        return send_single(
+            sub, wallet, hotkey, chunk[0],
+            live=live, log_path=log_path, done=done, delay=delay,
+        )
+
+    batch_intent = bt.Batch(intents=[make_intent(a, raw, hotkey) for a, raw, _ in chunk])
+    try:
+        if not live:
+            plan = sub.plan(batch_intent, wallet)
+            violations = plan_violations(plan)
+            if violations:
+                print(f"BATCH PLAN REJECTED ({len(chunk)} recipients): {violations}")
+                for addr, raw_amt, _ in chunk:
+                    log_row(log_path, addr, raw_amt, "FAIL", f"policy: {violations}"[:500])
+                return 0, len(chunk), False
+            fee = getattr(plan, "fee", "")
+            print(f"PLAN BATCH ({len(chunk)} recipients)  fee={fee}")
+            for addr, raw_amt, _ in chunk:
+                log_row(log_path, addr, raw_amt, "DRYRUN", f"batch({len(chunk)}) fee={fee}")
+            return len(chunk), 0, False
+
+        res = sub.execute(batch_intent, wallet)
+        if res.success:
+            detail = result_detail(res)
+            print(f"OK   BATCH ({len(chunk)} recipients)  {detail}")
+            for addr, raw_amt, _ in chunk:
+                log_row(log_path, addr, raw_amt, "OK", f"batch({len(chunk)}) {detail}".strip())
+                done.add(addr)
+            return len(chunk), 0, False
+
+        # Utility.batch_all reverted atomically: zero recipients in this chunk received funds.
+        err = getattr(res, "error", None)
+        code = getattr(err, "code", None)
+        remediation = getattr(err, "remediation", str(err))
+        print(f"BATCH REVERTED ({len(chunk)} recipients)  {code}: {remediation}")
+        if code == bt.ErrorCode.INSUFFICIENT_BALANCE:
+            for addr, raw_amt, _ in chunk:
+                log_row(log_path, addr, raw_amt, "FAIL", f"batch_revert {code}: {remediation}")
+            print("Out of balance; stopping.")
+            return 0, len(chunk), True
+        if code == bt.ErrorCode.RATE_LIMITED:
+            time.sleep(delay * 5)
+
+        print(f"Falling back to 1-by-1 for this chunk of {len(chunk)} recipients...")
+        ok_total = fail_total = 0
+        for row in chunk:
+            ok_d, fail_d, stop = send_single(
+                sub, wallet, hotkey, row,
+                live=live, log_path=log_path, done=done, delay=delay,
+            )
+            ok_total += ok_d
+            fail_total += fail_d
+            if stop:
+                return ok_total, fail_total, True
+            time.sleep(delay)
+        return ok_total, fail_total, False
+    except Exception as e:
+        # Unknown outcome: batch may have landed on-chain. Do NOT fall back (would double-send).
+        status = "ERROR" if live else "FAIL"
+        note = "  -> CHECK MANUALLY before retrying" if live else ""
+        print(f"ERR  BATCH ({len(chunk)} recipients)  {e}{note}")
+        for addr, raw_amt, _ in chunk:
+            log_row(log_path, addr, raw_amt, status, f"batch_err: {str(e)[:480]}")
+            if live:
+                done.add(addr)
+        return 0, len(chunk), False
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Production SN8 ($VANTA) alpha airdrop tool (Bittensor v11)."
+    )
+    ap.add_argument("csv", nargs="?", help="Path to recipients CSV")
     ap.add_argument("--live", action="store_true", help="Actually sign and submit transactions")
+    ap.add_argument("--yes", action="store_true",
+                    help="Skip interactive confirmation prompt in --live mode (for unattended runs)")
     ap.add_argument("--schema", action="store_true", help="Print transfer_stake schema and exit")
     ap.add_argument("--delay", type=float, default=2.0,
-                    help="Seconds to sleep between transactions (default: 2.0)")
+                    help="Seconds to sleep between submissions (default: 2.0)")
+    ap.add_argument("--batch-size", type=int, default=1,
+                    help="Recipients per atomic bt.Batch extrinsic (1 = 1-by-1, max 50; default: 1)")
     ap.add_argument("--max-total", type=str, default=None,
-                    help="Abort if the CSV sums to more alpha than this")
+                    help="Abort if CSV total exceeds this alpha amount (REQUIRED with --live)")
+    ap.add_argument("--max-per-recipient", type=str, default=None,
+                    help="Abort if any single recipient exceeds this alpha amount")
+    ap.add_argument("--min-per-recipient", type=str, default=None,
+                    help="Abort if any single recipient is below this alpha amount")
     ap.add_argument("--max-fee-tao", type=float, default=0.05,
-                    help="Per-tx Policy fee ceiling in TAO (default: 0.05)")
+                    help="Per-extrinsic Policy fee ceiling in TAO (default: 0.05)")
     ap.add_argument("--log", default=None,
                     help="Path to log CSV (default: <csv_stem>_log.csv)")
+    ap.add_argument("--skip-invalid", action="store_true",
+                    help="Skip & log invalid SS58 rows instead of aborting before start")
     ap.add_argument("--skip-preflight", action="store_true",
                     help="Skip on-chain stake/lock/TAO preflight check")
-    a = ap.parse_args()
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    ap = build_parser()
+    a = ap.parse_args(argv)
 
     if a.schema:
         print_schema()
         return
     if not a.csv:
-        ap.error("recipients.csv required")
+        ap.error("recipients CSV path required")
+    if a.delay < 0:
+        sys.exit("--delay must be >= 0")
+    if not (1 <= a.batch_size <= 50):
+        sys.exit("--batch-size must be between 1 and 50")
+    if a.max_fee_tao <= 0:
+        sys.exit("--max-fee-tao must be > 0")
+    if a.live and a.max_total is None:
+        sys.exit("--max-total is required in --live mode to prevent accidental overspend.")
+
+    max_total = parse_positive_decimal(a.max_total, "--max-total") if a.max_total is not None else None
+    max_per = parse_positive_decimal(a.max_per_recipient, "--max-per-recipient") if a.max_per_recipient else None
+    min_per = parse_positive_decimal(a.min_per_recipient, "--min-per-recipient") if a.min_per_recipient else None
+    if min_per is not None and max_per is not None and min_per > max_per:
+        sys.exit("--min-per-recipient cannot exceed --max-per-recipient")
 
     wallet_name = os.environ.get("BT_WALLET")
     hotkey = os.environ.get("VALIDATOR_HOTKEY")
@@ -201,116 +642,95 @@ def main():
     if not hotkey or not is_valid_ss58(hotkey):
         sys.exit(f"VALIDATOR_HOTKEY must be a valid Bittensor SS58 address, got: {hotkey!r}")
 
-    rows = load_recipients(a.csv)
-    total = sum((amt for _, _, amt in rows), Decimal("0"))
-    print(f"{len(rows)} recipients, {total} alpha total, mode={'LIVE' if a.live else 'DRY-RUN'}")
+    wallet = bt.Wallet(wallet_name)
+    sender_ss58: Optional[str] = None
+    try:
+        sender_ss58 = wallet.coldkeypub.ss58_address
+    except Exception:
+        pass
 
-    if a.max_total is not None:
-        try:
-            max_total = Decimal(a.max_total)
-        except InvalidOperation:
-            sys.exit(f"Invalid --max-total value: {a.max_total!r}")
-        if total > max_total:
-            sys.exit(f"Total {total} exceeds --max-total {max_total}; aborting.")
+    forbidden = {hotkey}
+    if sender_ss58:
+        forbidden.add(sender_ss58)
+
+    rows, invalid_rows = load_recipients(
+        a.csv,
+        skip_invalid=a.skip_invalid,
+        max_per_recipient=max_per,
+        min_per_recipient=min_per,
+        forbidden_addresses=forbidden,
+    )
+
+    csv_total = sum((amt for _, _, amt in rows), Decimal("0"))
+    if max_total is not None and csv_total > max_total:
+        sys.exit(f"CSV total {csv_total} alpha exceeds --max-total {max_total}; aborting.")
 
     log_path = a.log or f"{Path(a.csv).with_suffix('')}_log.csv"
     lock_file = acquire_lock(log_path)
 
-    done = already_sent(log_path)
-    remaining_rows = [(addr, raw, amt) for addr, raw, amt in rows if addr not in done and is_valid_ss58(addr)]
-    remaining_total = sum((amt for _, _, amt in remaining_rows), Decimal("0"))
-
-    # Guardrail: this connection can only touch SN8 and caps per-tx TAO fee.
-    network = os.environ.get("BT_NETWORK", "finney")
-    policy = bt.Policy(allowed_netuids=[NETUID], max_fee_tao=a.max_fee_tao)
-    sub = bt.Subtensor(network, policy=policy)
-    wallet = bt.Wallet(wallet_name)
-
-    if not a.skip_preflight:
-        preflight_check(sub, wallet, hotkey, remaining_total, len(remaining_rows))
-
-    ok = fail = skip = 0
     try:
-        for addr, raw_amt, _ in rows:
-            if not is_valid_ss58(addr):
-                print(f"SKIP invalid ss58: {addr}")
-                log_row(log_path, addr, raw_amt, "INVALID")
-                skip += 1
-                continue
-            if addr in done:
-                print(f"SKIP already sent: {addr}")
-                skip += 1
-                continue
+        done = already_sent(log_path)
+        remaining_rows = [row for row in rows if row[0] not in done]
+        already_done_count = len(rows) - len(remaining_rows)
 
-            intent = bt.TransferStake(
-                dest_coldkey_ss58=addr,
-                hotkey_ss58=hotkey,
-                origin_netuid=NETUID,
-                dest_netuid=NETUID,
-                amount_alpha=raw_amt,
+        # Guardrail: this connection can only touch SN8 and caps per-extrinsic TAO fee.
+        network = os.environ.get("BT_NETWORK", "finney")
+        policy = bt.Policy(allowed_netuids=[NETUID], max_fee_tao=a.max_fee_tao)
+        sub = bt.Subtensor(network, policy=policy)
+
+        est_fee: Optional[Decimal] = None
+        if not a.skip_preflight:
+            est_fee = preflight_check(sub, wallet, hotkey, remaining_rows, a.batch_size)
+
+        print_summary(
+            network=network,
+            wallet_name=wallet_name,
+            sender_ss58=sender_ss58,
+            hotkey=hotkey,
+            total_rows=len(rows) + len(invalid_rows),
+            already_done=already_done_count,
+            invalid_count=len(invalid_rows),
+            remaining_rows=remaining_rows,
+            batch_size=a.batch_size,
+            est_fee=est_fee,
+            live=a.live,
+            log_path=log_path,
+        )
+
+        if a.live:
+            confirm_live_run(remaining_rows, auto_yes=a.yes)
+
+        ok = fail = 0
+        skip = already_done_count + len(invalid_rows)
+
+        for _, bad_addr, bad_amt in invalid_rows:
+            print(f"SKIP invalid ss58: {bad_addr}")
+            log_row(log_path, bad_addr, bad_amt, "INVALID")
+
+        if already_done_count:
+            print(f"Skipping {already_done_count} already-logged (OK/ERROR) recipient(s).")
+
+        chunks = list(chunked(remaining_rows, a.batch_size))
+        for idx, chunk in enumerate(chunks):
+            ok_d, fail_d, stop = send_chunk(
+                sub, wallet, hotkey, chunk,
+                live=a.live, log_path=log_path, done=done, delay=a.delay,
             )
+            ok += ok_d
+            fail += fail_d
+            if stop:
+                break
+            if idx + 1 < len(chunks) and a.delay > 0:
+                time.sleep(a.delay)
 
-            try:
-                if not a.live:
-                    plan = sub.plan(intent, wallet)
-                    policy_ok = getattr(plan, "policy_ok", getattr(plan, "allowed", True))
-                    if policy_ok is False:
-                        print(f"PLAN REJECTED {addr} {raw_amt}: {plan}")
-                        log_row(log_path, addr, raw_amt, "FAIL", f"policy: {str(plan)[:450]}")
-                        fail += 1
-                    else:
-                        print(f"PLAN {addr} {raw_amt}: {plan}")
-                        log_row(log_path, addr, raw_amt, "DRYRUN", str(plan)[:500])
-                        ok += 1
-                else:
-                    res = sub.execute(intent, wallet)
-                    if res.success:
-                        detail = " ".join(
-                            str(x)
-                            for x in (
-                                getattr(res, "extrinsic_id", None),
-                                getattr(res, "explorer_url", None),
-                            )
-                            if x
-                        )
-                        print(f"OK   {addr} {raw_amt}  {detail}")
-                        log_row(log_path, addr, raw_amt, "OK", detail)
-                        done.add(addr)
-                        ok += 1
-                    else:
-                        err = getattr(res, "error", None)
-                        code = getattr(err, "code", None)
-                        remediation = getattr(err, "remediation", str(err))
-                        print(f"FAIL {addr} {raw_amt}  {code}: {remediation}")
-                        log_row(log_path, addr, raw_amt, "FAIL", f"{code}: {remediation}")
-                        fail += 1
-                        if code == bt.ErrorCode.INSUFFICIENT_BALANCE:
-                            print("Out of balance; stopping.")
-                            break
-                        if code == bt.ErrorCode.RATE_LIMITED:
-                            time.sleep(a.delay * 5)
-            except Exception as e:
-                # In live mode the tx may have been submitted before the exception
-                # (e.g. connection drop). Logged as ERROR and NOT retried on re-run;
-                # check the address on an explorer, then delete its ERROR row to retry.
-                status = "ERROR" if a.live else "FAIL"
-                note = "  -> CHECK MANUALLY before retrying" if a.live else ""
-                print(f"ERR  {addr} {raw_amt}  {e}{note}")
-                log_row(log_path, addr, raw_amt, status, str(e)[:500])
-                if a.live:
-                    done.add(addr)
-                fail += 1
-
-            time.sleep(a.delay)
+        print(
+            f"\nDone. ok={ok} failed={fail} skipped={skip}. "
+            f"Log: {log_path} (re-run to retry FAIL rows)"
+        )
     except KeyboardInterrupt:
-        print("\nInterrupted by user.")
+        print("\nInterrupted by user. Safe to re-run; OK and ERROR rows will be skipped.")
     finally:
         lock_file.close()
-
-    print(
-        f"\nDone. ok={ok} failed={fail} skipped={skip}. "
-        f"Log: {log_path} (re-run to retry FAIL rows)"
-    )
 
 
 if __name__ == "__main__":
