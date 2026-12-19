@@ -63,10 +63,11 @@ Every safeguard runs **before** a single transaction is signed:
 2. **Duplicate, self, and hotkey protection:** Aborts if any recipient address appears more than once, matches your sender coldkey, or matches `VALIDATOR_HOTKEY`.
 3. **Mandatory `--max-total` in `--live` mode:** You must explicitly pass the total alpha cap on the command line so you can never accidentally run the wrong CSV.
 4. **Per-recipient bounds (`--max-per-recipient` / `--min-per-recipient`):** Catches extra-zero or missing-zero fat-fingers (e.g. `10000` instead of `100`).
-5. **On-chain preflight check:** Queries `finney` (or `BT_NETWORK`) before starting to confirm:
+5. **On-chain preflight check & recipient screening:** Queries `finney` (or `BT_NETWORK`) before starting to confirm:
    - SN8 stake on `VALIDATOR_HOTKEY` is strictly greater than remaining total alpha.
    - Unlocked SN8 alpha covers the remaining total (recipients reject locked alpha by default with `AccountRejectsLockedAlpha`).
    - Free TAO covers the live-probed total transaction fees + safety margin.
+   - **Opt-out screening (`set-reject-staking-hotkey-growth`):** Checks `SubtensorModule.AccountFlags` (bit 1) and `StakingHotkeys` for every remaining recipient, automatically excluding opt-out wallets before submission so they don't burn TAO fees or cause `bt.Batch` reverts (disable with `--no-screen`).
 6. **SDK `bt.Policy` hard-bound:** Connection is pinned to `bt.Policy(allowed_netuids=[8], max_fee_tao=...)` so it cannot touch any other subnet or exceed the per-extrinsic TAO fee cap.
 7. **Distribution summary & typed confirmation gate:** Before `--live` submits anything, the script prints the network, sender, hotkey, recipient counts, total/min/median/max alpha, **Top 5 largest payouts**, and estimated TAO fees, and requires typing:
    ```text
@@ -201,7 +202,8 @@ python vanta_airdrop.py recipients.csv --verify --offline
 | `--max-fee-tao T` | `0.05` | Per-extrinsic `bt.Policy` fee cap in TAO |
 | `--log PATH` | `<csv>_log.csv` | Custom path for the resumable log CSV |
 | `--skip-invalid` | off | Log & skip invalid SS58 rows instead of aborting upfront |
-| `--skip-preflight` | off | Skip on-chain stake/lock/TAO preflight check |
+| `--skip-preflight` | off | Skip on-chain stake/lock/TAO preflight check and recipient screening |
+| `--no-screen` | off | Skip on-chain recipient screening for `set-reject-staking-hotkey-growth` |
 | `--schema` | off | Print the live `transfer_stake` intent schema and exit |
 
 ---

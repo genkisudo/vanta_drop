@@ -42,6 +42,8 @@ import bittensor as bt
 NETUID = 8
 MAX_ALPHA_DECIMALS = 9  # 1 alpha = 1e9 rao
 TAO_FEE_MARGIN = Decimal("0.0005")  # existential deposit + fee fluctuation cushion
+# Bit 1 of SubtensorModule.AccountFlags (pallets/subtensor/src/lib.rs)
+ACCOUNT_FLAGS_REJECT_STAKING_HOTKEY_GROWTH = 1 << 1
 SS58_PREFIX = b"SS58PRE"
 BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 BASE58_MAP = {ch: i for i, ch in enumerate(BASE58_ALPHABET)}
@@ -367,6 +369,66 @@ def preflight_check(
     return est_total_fee
 
 
+def screen_recipients(
+    sub,
+    rows: Sequence[RecipientRow],
+    hotkey: str,
+) -> Tuple[List[RecipientRow], List[RecipientRow]]:
+    """
+    Screen recipients for on-chain `set-reject-staking-hotkey-growth` opt-out
+    (bit 1 of SubtensorModule.AccountFlags).
+
+    A recipient rejects incoming transfers on `hotkey` only when bit 1 is set AND
+    they neither own `hotkey` nor already have `hotkey` in their StakingHotkeys.
+    Returns (eligible_rows, rejected_rows).
+    """
+    if not rows:
+        return [], []
+    subtensor_storage = getattr(getattr(bt, "storage", None), "SubtensorModule", None)
+    if subtensor_storage is None or not hasattr(sub, "query"):
+        return list(rows), []
+
+    hotkey_owner = None
+    try:
+        hotkey_owner = sub.query(subtensor_storage.Owner, [hotkey])
+    except Exception:
+        pass
+
+    eligible: List[RecipientRow] = []
+    rejected: List[RecipientRow] = []
+    warned = False
+
+    for row in rows:
+        addr = row[0]
+        if hotkey_owner and addr == hotkey_owner:
+            eligible.append(row)
+            continue
+        try:
+            flags = sub.query(subtensor_storage.AccountFlags, [addr])
+            flags_int = int(flags) if isinstance(flags, (int, str)) else 0
+            if flags_int & ACCOUNT_FLAGS_REJECT_STAKING_HOTKEY_GROWTH:
+                hotkeys = sub.query(subtensor_storage.StakingHotkeys, [addr]) or []
+                if hotkey not in hotkeys:
+                    rejected.append(row)
+                    continue
+        except Exception as e:
+            if not warned:
+                print(f"WARN recipient screening read failed ({e}); keeping unscreened recipients.")
+                warned = True
+        eligible.append(row)
+
+    if rejected:
+        print(
+            f"Preflight screen: {len(rejected)} recipient(s) have "
+            "`set-reject-staking-hotkey-growth` enabled and will be skipped:"
+        )
+        for addr, raw_amt, _ in rejected:
+            print(f"  - {addr}  ({raw_amt} alpha)")
+    else:
+        print(f"Preflight screen: all {len(eligible)} remaining recipient(s) accept transfers on {hotkey}.")
+    return eligible, rejected
+
+
 def print_summary(
     *,
     network: str,
@@ -376,6 +438,7 @@ def print_summary(
     total_rows: int,
     already_done: int,
     invalid_count: int,
+    rejected_count: int,
     remaining_rows: Sequence[RecipientRow],
     batch_size: int,
     est_fee: Optional[Decimal],
@@ -393,7 +456,8 @@ def print_summary(
     print(f"  Submission mode:  {mode_desc}")
     print(
         f"  Recipients:       {len(remaining_rows)} remaining "
-        f"(total={total_rows}, already_sent={already_done}, invalid={invalid_count})"
+        f"(total={total_rows}, already_sent={already_done}, "
+        f"invalid={invalid_count}, opt_out={rejected_count})"
     )
     if remaining_rows:
         stats = compute_stats(remaining_rows)
@@ -777,7 +841,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--skip-invalid", action="store_true",
                     help="Skip & log invalid SS58 rows instead of aborting before start")
     ap.add_argument("--skip-preflight", action="store_true",
-                    help="Skip on-chain stake/lock/TAO preflight check")
+                    help="Skip on-chain stake/lock/TAO preflight check and recipient screening")
+    ap.add_argument("--no-screen", action="store_true",
+                    help="Skip on-chain recipient screening for set-reject-staking-hotkey-growth")
     return ap
 
 
@@ -864,6 +930,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         policy = bt.Policy(allowed_netuids=[NETUID], max_fee_tao=a.max_fee_tao)
         sub = bt.Subtensor(network, policy=policy)
 
+        rejected_rows: List[RecipientRow] = []
+        if not a.skip_preflight and not a.no_screen and remaining_rows:
+            remaining_rows, rejected_rows = screen_recipients(sub, remaining_rows, hotkey)
+
         est_fee: Optional[Decimal] = None
         if not a.skip_preflight:
             est_fee = preflight_check(sub, wallet, hotkey, remaining_rows, a.batch_size)
@@ -876,6 +946,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             total_rows=len(rows) + len(invalid_rows),
             already_done=already_done_count,
             invalid_count=len(invalid_rows),
+            rejected_count=len(rejected_rows),
             remaining_rows=remaining_rows,
             batch_size=a.batch_size,
             est_fee=est_fee,
@@ -892,6 +963,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         for _, bad_addr, bad_amt in invalid_rows:
             print(f"SKIP invalid ss58: {bad_addr}")
             log_row(log_path, bad_addr, bad_amt, "INVALID")
+
+        for rej_addr, rej_amt, _ in rejected_rows:
+            print(f"FAIL preflight opt-out: {rej_addr}  (set-reject-staking-hotkey-growth)")
+            log_row(
+                log_path,
+                rej_addr,
+                rej_amt,
+                "FAIL",
+                "preflight_screen: recipient has set-reject-staking-hotkey-growth enabled",
+            )
+            fail += 1
 
         if already_done_count:
             print(f"Skipping {already_done_count} already-logged (OK/ERROR) recipient(s).")

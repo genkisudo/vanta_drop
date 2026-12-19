@@ -50,6 +50,13 @@ def _install_mock_bittensor():
     bt.Wallet = Wallet
     bt.Subtensor = MagicMock()
     bt.intents = types.SimpleNamespace(list_tools=lambda: [{"name": "transfer_stake"}])
+    bt.storage = types.SimpleNamespace(
+        SubtensorModule=types.SimpleNamespace(
+            Owner="SubtensorModule.Owner",
+            AccountFlags="SubtensorModule.AccountFlags",
+            StakingHotkeys="SubtensorModule.StakingHotkeys",
+        )
+    )
     sys.modules["bittensor"] = bt
     return bt
 
@@ -402,6 +409,101 @@ class TestVerifyMode(unittest.TestCase):
             va.main([csv_path, "--verify", "--offline"])
         with self.assertRaises(SystemExit):
             va.main([csv_path, "--verify", "--live"])
+
+
+class TestRecipientScreening(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+
+    def test_screen_recipients_flag_and_hotkey_rules(self):
+        mod = va.bt.storage.SubtensorModule
+        rows = [
+            (RCPT1_ADDR, "1", Decimal("1")),  # bit 1 set, hotkey NOT in StakingHotkeys -> REJECTED
+            (RCPT2_ADDR, "2", Decimal("2")),  # bit 1 set, hotkey ALREADY in StakingHotkeys -> ELIGIBLE
+            (RCPT3_ADDR, "3", Decimal("3")),  # bit 1 unset (0) -> ELIGIBLE
+        ]
+
+        def fake_query(item, params):
+            if item == mod.Owner:
+                return None
+            if item == mod.AccountFlags:
+                return va.ACCOUNT_FLAGS_REJECT_STAKING_HOTKEY_GROWTH if params[0] in (RCPT1_ADDR, RCPT2_ADDR) else 0
+            if item == mod.StakingHotkeys:
+                return [HOTKEY_ADDR] if params[0] == RCPT2_ADDR else []
+            return None
+
+        sub = MagicMock()
+        sub.query.side_effect = fake_query
+
+        eligible, rejected = va.screen_recipients(sub, rows, HOTKEY_ADDR)
+        self.assertEqual([r[0] for r in rejected], [RCPT1_ADDR])
+        self.assertEqual([r[0] for r in eligible], [RCPT2_ADDR, RCPT3_ADDR])
+
+    def test_screen_allows_hotkey_owner_even_with_flag_set(self):
+        mod = va.bt.storage.SubtensorModule
+        rows = [(RCPT1_ADDR, "1", Decimal("1"))]
+
+        def fake_query(item, params):
+            if item == mod.Owner:
+                return RCPT1_ADDR
+            if item == mod.AccountFlags:
+                return va.ACCOUNT_FLAGS_REJECT_STAKING_HOTKEY_GROWTH
+            return []
+
+        sub = MagicMock()
+        sub.query.side_effect = fake_query
+        eligible, rejected = va.screen_recipients(sub, rows, HOTKEY_ADDR)
+        self.assertEqual(len(eligible), 1)
+        self.assertEqual(rejected, [])
+
+    def test_main_excludes_opt_out_recipient_from_live_batch(self):
+        csv_path = str(Path(self.td.name) / "screen.csv")
+        Path(csv_path).write_text(f"{RCPT1_ADDR},1\n{RCPT2_ADDR},2\n", encoding="utf-8")
+        log_path = str(Path(self.td.name) / "screen_log.csv")
+
+        mod = va.bt.storage.SubtensorModule
+        sub = MagicMock()
+        sub.staking.get.return_value = types.SimpleNamespace(alpha=Decimal("50"))
+        sub.locks.coldkey_lock.return_value = types.SimpleNamespace(alpha=Decimal("0"))
+        sub.balances.get.return_value = types.SimpleNamespace(tao=Decimal("1.0"))
+        sub.plan.return_value = types.SimpleNamespace(
+            fee=types.SimpleNamespace(tao=Decimal("0.0004")), violations=[]
+        )
+        sub.execute.return_value = types.SimpleNamespace(
+            success=True, extrinsic_id="300-1", explorer_url="https://taomarketcap.com/extrinsics/300-1"
+        )
+
+        def fake_query(item, params):
+            if item == mod.Owner:
+                return None
+            if item == mod.AccountFlags:
+                return va.ACCOUNT_FLAGS_REJECT_STAKING_HOTKEY_GROWTH if params[0] == RCPT1_ADDR else 0
+            if item == mod.StakingHotkeys:
+                return []
+            return None
+
+        sub.query.side_effect = fake_query
+        wallet_mock = types.SimpleNamespace(
+            name="test_sender", coldkeypub=types.SimpleNamespace(ss58_address=SENDER_ADDR)
+        )
+        with patch.dict(
+            os.environ,
+            {"BT_WALLET": "test_sender", "VALIDATOR_HOTKEY": HOTKEY_ADDR, "BT_NETWORK": "finney"},
+        ), patch.object(va.bt, "Subtensor", return_value=sub), patch.object(
+            va.bt, "Wallet", return_value=wallet_mock
+        ):
+            va.main([csv_path, "--live", "--yes", "--max-total", "10", "--batch-size", "2", "--delay", "0"])
+
+        # Only RCPT2 should be executed; RCPT1 should be logged as FAIL via preflight_screen
+        self.assertEqual(sub.execute.call_count, 1)
+        self.assertEqual(sub.execute.call_args[0][0].dest_coldkey_ss58, RCPT2_ADDR)
+        with open(log_path, encoding="utf-8", newline="") as f:
+            rows = list(csv.reader(f))[1:]
+        by_addr = {r[0]: (r[2], r[4]) for r in rows}
+        self.assertEqual(by_addr[RCPT1_ADDR][0], "FAIL")
+        self.assertIn("preflight_screen", by_addr[RCPT1_ADDR][1])
+        self.assertEqual(by_addr[RCPT2_ADDR][0], "OK")
 
 
 class TestBashScript(unittest.TestCase):
