@@ -35,7 +35,7 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import bittensor as bt
 
@@ -581,12 +581,182 @@ def send_chunk(
         return 0, len(chunk), False
 
 
+AUDIT_HEADER = [
+    "address",
+    "expected_alpha",
+    "log_status",
+    "on_chain_sn8_alpha",
+    "verdict",
+    "timestamp",
+    "detail",
+]
+# Allow up to 10 rao (1e-8 alpha) rounding tolerance for Bittensor pool-share accounting
+SHARE_ROUNDING_TOLERANCE = Decimal("0.00000001")
+
+
+def load_log_entries(log_path: str) -> Dict[str, Tuple[str, str, str, str]]:
+    """
+    Read the payout log and return the authoritative status per address:
+    {address: (amount, status, timestamp, detail)}.
+
+    Priority: OK > ERROR > FAIL (DRYRUN rows are ignored for live payout status).
+    """
+    priority = {"OK": 3, "ERROR": 2, "FAIL": 1}
+    entries: Dict[str, Tuple[str, str, str, str]] = {}
+    if not os.path.exists(log_path):
+        return entries
+    with open(log_path, encoding="utf-8", newline="") as f:
+        for row in csv.reader(f):
+            if not row or row[0] == LOG_HEADER[0] or len(row) < 3:
+                continue
+            addr = row[0].strip()
+            amt = row[1].strip() if len(row) > 1 else ""
+            status = row[2].strip()
+            ts = row[3].strip() if len(row) > 3 else ""
+            detail = row[4].strip() if len(row) > 4 else ""
+            if status not in priority:
+                continue
+            prev = entries.get(addr)
+            if prev is None or priority[status] >= priority[prev[1]]:
+                entries[addr] = (amt, status, ts, detail)
+    return entries
+
+
+def verify_airdrop(
+    csv_path: str,
+    log_path: str,
+    *,
+    hotkey: Optional[str],
+    network: str,
+    offline: bool = False,
+    report_path: Optional[str] = None,
+    skip_invalid: bool = False,
+) -> int:
+    """
+    Reconcile recipients CSV against the payout log and (unless offline=True) live on-chain
+    SN8 stake balances on VALIDATOR_HOTKEY.
+
+    Returns 0 if all valid recipients are logged OK, or 1 if any are ERROR, FAIL, or PENDING.
+    """
+    rows, invalid_rows = load_recipients(csv_path, skip_invalid=skip_invalid)
+    log_entries = load_log_entries(log_path)
+
+    sub = None
+    if not offline:
+        if not hotkey or not is_valid_ss58(hotkey):
+            sys.exit(
+                f"VALIDATOR_HOTKEY must be a valid Bittensor SS58 address for on-chain --verify "
+                f"(got {hotkey!r}), or pass --offline."
+            )
+        sub = bt.Subtensor(network)
+
+    counts = {"OK": 0, "ERROR": 0, "FAIL": 0, "PENDING": 0}
+    alpha_totals = {k: Decimal("0") for k in counts}
+    verdict_counts: Dict[str, int] = {}
+    audit_rows: List[List[str]] = []
+    attention_rows: List[Tuple[str, str, str, str, str, str]] = []
+
+    for addr, raw_amt, expected_amt in rows:
+        entry = log_entries.get(addr)
+        if entry is None:
+            log_status, ts, detail = "PENDING", "", ""
+        else:
+            _, log_status, ts, detail = entry
+
+        counts[log_status] += 1
+        alpha_totals[log_status] += expected_amt
+
+        on_chain_str = ""
+        on_chain_amt: Optional[Decimal] = None
+        if sub is not None:
+            try:
+                stake = sub.staking.get(addr, hotkey, NETUID)
+                on_chain_amt = Decimal(str(stake.alpha))
+                on_chain_str = format_decimal(on_chain_amt)
+            except Exception as e:
+                on_chain_str = f"ERR:{e}"
+
+        threshold = expected_amt - SHARE_ROUNDING_TOLERANCE
+        if log_status == "OK":
+            if on_chain_amt is None:
+                verdict = "LOGGED_OK"
+            elif on_chain_amt >= threshold:
+                verdict = "VERIFIED_ON_CHAIN"
+            else:
+                verdict = "OK_MOVED_OR_UNSTAKED"
+        elif log_status == "ERROR":
+            if on_chain_amt is None:
+                verdict = "ERROR_NEEDS_CHECK"
+            elif on_chain_amt >= threshold:
+                verdict = "ERROR_LIKELY_LANDED"
+            else:
+                verdict = "ERROR_NOT_FOUND_ON_CHAIN"
+        elif log_status == "FAIL":
+            verdict = "NEEDS_RETRY"
+        else:
+            verdict = "NOT_SENT"
+
+        verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
+        audit_rows.append([addr, raw_amt, log_status, on_chain_str, verdict, ts, detail])
+        if log_status != "OK":
+            attention_rows.append((addr, raw_amt, log_status, on_chain_str, verdict, detail))
+
+    total_expected = sum((amt for _, _, amt in rows), Decimal("0"))
+    print("\n" + "=" * 68)
+    print(f"  VANTA (SN8) AIRDROP VERIFICATION  [{'OFFLINE' if offline else network}]")
+    print("=" * 68)
+    print(f"  Recipients CSV:   {csv_path} ({len(rows)} valid, {len(invalid_rows)} invalid)")
+    print(f"  Payout log:       {log_path} ({'found' if os.path.exists(log_path) else 'NOT FOUND'})")
+    if not offline:
+        print(f"  Validator hotkey: {hotkey}")
+    print(f"  Target total:     {format_decimal(total_expected)} alpha")
+    print("-" * 68)
+    for st in ("OK", "ERROR", "FAIL", "PENDING"):
+        print(f"  {st:8s}: {counts[st]:5d} wallets   {format_decimal(alpha_totals[st])} alpha")
+    print("-" * 68)
+    print("  Verdicts:")
+    for verdict, cnt in sorted(verdict_counts.items()):
+        print(f"    - {verdict}: {cnt}")
+    print("=" * 68)
+
+    if attention_rows:
+        print("\nRecipients requiring attention:")
+        for addr, raw_amt, log_status, on_chain_str, verdict, detail in attention_rows:
+            chain_note = f"  on_chain={on_chain_str}" if on_chain_str else ""
+            detail_note = f"  ({detail[:120]})" if detail else ""
+            print(f"  [{log_status:7s} -> {verdict}] {addr}  {raw_amt} alpha{chain_note}{detail_note}")
+        if counts["ERROR"]:
+            print(
+                "\nACTION for ERROR rows: verify on an explorer before retrying. "
+                "Do NOT retry ERROR_LIKELY_LANDED rows without confirming the tx failed."
+            )
+        if counts["FAIL"] or counts["PENDING"]:
+            print("ACTION for FAIL/PENDING rows: re-run the airdrop command to send/retry them.")
+    else:
+        print("\nAll recipients in CSV are confirmed OK.")
+
+    if report_path:
+        with open(report_path, "w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(AUDIT_HEADER)
+            w.writerows(audit_rows)
+        print(f"Audit report written to: {report_path}")
+
+    return 0 if (counts["ERROR"] == 0 and counts["FAIL"] == 0 and counts["PENDING"] == 0) else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Production SN8 ($VANTA) alpha airdrop tool (Bittensor v11)."
     )
     ap.add_argument("csv", nargs="?", help="Path to recipients CSV")
     ap.add_argument("--live", action="store_true", help="Actually sign and submit transactions")
+    ap.add_argument("--verify", action="store_true",
+                    help="Read-only post-run reconciliation of CSV + log against on-chain SN8 stake")
+    ap.add_argument("--report", default=None,
+                    help="Write verification audit report CSV to this path (used with --verify)")
+    ap.add_argument("--offline", action="store_true",
+                    help="Skip on-chain RPC stake checks during --verify (reconcile log vs CSV only)")
     ap.add_argument("--yes", action="store_true",
                     help="Skip interactive confirmation prompt in --live mode (for unattended runs)")
     ap.add_argument("--schema", action="store_true", help="Print transfer_stake schema and exit")
@@ -620,6 +790,22 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         return
     if not a.csv:
         ap.error("recipients CSV path required")
+    if a.verify and a.live:
+        sys.exit("--verify cannot be combined with --live.")
+    if a.verify:
+        log_path = a.log or f"{Path(a.csv).with_suffix('')}_log.csv"
+        rc = verify_airdrop(
+            a.csv,
+            log_path,
+            hotkey=os.environ.get("VALIDATOR_HOTKEY"),
+            network=os.environ.get("BT_NETWORK", "finney"),
+            offline=a.offline,
+            report_path=a.report,
+            skip_invalid=a.skip_invalid,
+        )
+        if rc != 0:
+            sys.exit(rc)
+        return
     if a.delay < 0:
         sys.exit("--delay must be >= 0")
     if not (1 <= a.batch_size <= 50):

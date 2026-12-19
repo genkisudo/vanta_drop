@@ -167,6 +167,20 @@ Every run writes to `<csv_stem>_log.csv` (or `--log PATH`) with columns:
 
 To retry any `FAIL` rows (e.g. after a transient RPC error or rate limit), simply re-run the exact same command. Keep `<csv_stem>_log.csv` as your permanent payout audit record.
 
+### 7. Post-Run Verification & Audit Report (`--verify`)
+
+After a run finishes (or to inspect `ERROR` rows without needing your private key or password), run read-only reconciliation against on-chain SN8 stake balances:
+
+```bash
+# Reconcile recipients.csv + recipients_log.csv against live chain state and export an audit CSV
+VALIDATOR_HOTKEY=5FeN... python vanta_airdrop.py recipients.csv --verify --report audit_report.csv
+
+# Offline reconciliation (log vs CSV only, no RPC calls or VALIDATOR_HOTKEY needed)
+python vanta_airdrop.py recipients.csv --verify --offline
+```
+
+`--verify` exits `0` when 100% of recipients are confirmed `OK`, or `1` if any `ERROR`, `FAIL`, or `PENDING` rows remain. For `ERROR` rows, it flags `ERROR_LIKELY_LANDED` (on-chain SN8 stake covers the payout — **do not retry**) vs `ERROR_NOT_FOUND_ON_CHAIN` (check explorer, likely safe to delete the `ERROR` row and retry).
+
 ---
 
 ## CLI Options Reference
@@ -175,6 +189,9 @@ To retry any `FAIL` rows (e.g. after a transient RPC error or rate limit), simpl
 |---|---|---|
 | `csv` | *(required)* | Path to recipients CSV |
 | `--live` | off | Sign and submit real transactions (default is dry-run) |
+| `--verify` | off | Read-only post-run reconciliation of CSV + log against on-chain SN8 stake |
+| `--report PATH` | none | Export `--verify` audit report CSV (`address,expected_alpha,log_status,on_chain_sn8_alpha,verdict,timestamp,detail`) |
+| `--offline` | off | Skip on-chain RPC stake queries during `--verify` |
 | `--yes` | off | Skip interactive typed confirmation in `--live` mode |
 | `--max-total N` | none | Abort if CSV total exceeds `N` alpha (**required with `--live`**) |
 | `--max-per-recipient M` | none | Abort if any single recipient exceeds `M` alpha |

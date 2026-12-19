@@ -324,6 +324,86 @@ class TestExecutionFlows(unittest.TestCase):
             lf.close()
 
 
+class TestVerifyMode(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+
+    def write_file(self, name: str, content: str) -> str:
+        p = Path(self.td.name) / name
+        p.write_text(content, encoding="utf-8")
+        return str(p)
+
+    def test_verify_all_ok_on_chain_with_report(self):
+        csv_path = self.write_file("drop.csv", f"{RCPT1_ADDR},10\n{RCPT2_ADDR},5\n")
+        log_path = self.write_file(
+            "drop_log.csv",
+            "address,amount,status,timestamp,detail\n"
+            f"{RCPT1_ADDR},10,OK,2026-12-19T00:00:00+00:00,100-1 https://example/1\n"
+            f"{RCPT2_ADDR},5,OK,2026-12-19T00:00:01+00:00,100-2 https://example/2\n",
+        )
+        report_path = str(Path(self.td.name) / "audit.csv")
+
+        sub = MagicMock()
+        # RCPT1 has 1-rao pool-share rounding (9.999999999); RCPT2 moved funds away (0)
+        sub.staking.get.side_effect = [
+            types.SimpleNamespace(alpha=Decimal("9.999999999")),
+            types.SimpleNamespace(alpha=Decimal("0")),
+        ]
+        with patch.object(va.bt, "Subtensor", return_value=sub):
+            rc = va.verify_airdrop(
+                csv_path, log_path, hotkey=HOTKEY_ADDR, network="finney", report_path=report_path
+            )
+        self.assertEqual(rc, 0)
+        with open(report_path, encoding="utf-8", newline="") as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(rows[0], va.AUDIT_HEADER)
+        self.assertEqual(rows[1][4], "VERIFIED_ON_CHAIN")
+        self.assertEqual(rows[2][4], "OK_MOVED_OR_UNSTAKED")
+
+    def test_verify_classifies_error_fail_and_pending(self):
+        csv_path = self.write_file(
+            "mix.csv",
+            f"{RCPT1_ADDR},10\n{RCPT2_ADDR},5\n{RCPT3_ADDR},3\n",
+        )
+        log_path = self.write_file(
+            "mix_log.csv",
+            "address,amount,status,timestamp,detail\n"
+            f"{RCPT1_ADDR},10,ERROR,2026-12-19T00:00:00+00:00,timeout\n"
+            f"{RCPT2_ADDR},5,ERROR,2026-12-19T00:00:01+00:00,ws dropped\n",
+        )
+        report_path = str(Path(self.td.name) / "mix_audit.csv")
+        sub = MagicMock()
+        # RCPT1 landed on-chain (10), RCPT2 did not (0), RCPT3 never attempted (0)
+        sub.staking.get.side_effect = [
+            types.SimpleNamespace(alpha=Decimal("10")),
+            types.SimpleNamespace(alpha=Decimal("0")),
+            types.SimpleNamespace(alpha=Decimal("0")),
+        ]
+        with patch.object(va.bt, "Subtensor", return_value=sub):
+            rc = va.verify_airdrop(
+                csv_path, log_path, hotkey=HOTKEY_ADDR, network="finney", report_path=report_path
+            )
+        self.assertEqual(rc, 1)
+        with open(report_path, encoding="utf-8", newline="") as f:
+            rows = list(csv.reader(f))
+        verdicts = {r[0]: r[4] for r in rows[1:]}
+        self.assertEqual(verdicts[RCPT1_ADDR], "ERROR_LIKELY_LANDED")
+        self.assertEqual(verdicts[RCPT2_ADDR], "ERROR_NOT_FOUND_ON_CHAIN")
+        self.assertEqual(verdicts[RCPT3_ADDR], "NOT_SENT")
+
+    def test_verify_offline_requires_no_wallet_or_hotkey_and_rejects_live(self):
+        csv_path = self.write_file("off.csv", f"{RCPT1_ADDR},1\n")
+        self.write_file(
+            "off_log.csv",
+            f"address,amount,status,timestamp,detail\n{RCPT1_ADDR},1,OK,2026-12-19T00:00:00+00:00,1-1\n",
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            va.main([csv_path, "--verify", "--offline"])
+        with self.assertRaises(SystemExit):
+            va.main([csv_path, "--verify", "--live"])
+
+
 class TestBashScript(unittest.TestCase):
     def test_bash_syntax_and_mock_run(self):
         script = str(REPO_ROOT / "vanta_airdrop.sh")
