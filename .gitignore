@@ -1,0 +1,10 @@
+# Recipient lists, payout logs, and lockfiles
+*.csv
+*.lock
+
+# Secrets and local environments
+.env
+.env.*
+.venv/
+__pycache__/
+*.pyc

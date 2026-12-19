@@ -16,58 +16,54 @@ One `transfer_stake` transaction per recipient, run without anyone at the keyboa
 
 ## Requirements
 
-- Python 3 with the `bittensor` SDK (the version with `bt.Subtensor`, intents and `execute_tool`)
-- A coldkey wallet holding **unlocked** SN8 stake on a validator hotkey
+- Python 3.10–3.14 with `bittensor` v11 (`pip install bittensor` — includes both the SDK and `btcli`)
+- A coldkey wallet holding **unlocked** SN8 stake on a validator hotkey (with small dust/fee headroom above the CSV total)
 - Some free TAO in the coldkey for transaction fees
 
 ## recipients.csv
 
-One recipient per line, no header. Lines starting with `#` are ignored.
+One recipient per line, no header. Blank lines and lines starting with `#` are ignored.
 
 ```
 5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty,12.5
 5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy,3
 ```
 
-- Addresses must be ss58 Bittensor coldkeys (starting with `5…`). Invalid addresses are skipped and logged.
-- Duplicate addresses abort the run. Merge them first.
+- Addresses must be valid Bittensor SS58 coldkeys (prefix `42`, starting with `5…`, valid Blake2b checksum). Invalid addresses are skipped and logged.
+- Duplicate addresses or non-positive/malformed amounts abort the run before any transaction is sent.
 
 ## Pre-production checklist
 
-**These scripts have not been run against a live chain.** Parts of them are guesses based on the SDK docs. Tick every item before a real run.
+**Always test on testnet or with a single address you control before a real run.**
 
-### Unverified in the code (must check)
-- [ ] `python vanta_airdrop.py --schema` prints the `transfer_stake` schema (i.e. `bt.intents.list_tools()` returns something the search can read)
-- [ ] The `FIELD` names in `vanta_airdrop.py` match that schema exactly (`destination_coldkey_ss58`, `hotkey_ss58`, `origin_netuid`, `destination_netuid`, `amount_alpha` are guesses)
-- [ ] `bt.TransferStake` is the real SDK class name (used for dry-run `sub.plan()`)
-- [ ] `amount_alpha` as a string (e.g. `"12.5"`) is accepted and interpreted as alpha, not rao
-- [ ] `bt.Subtensor(network, policy=...)` accepts the network as the first positional argument
-- [ ] Bash only: `btcli tx transfer_stake --help` flag names match the `CMD` array (`--origin-netuid`, `--destination-netuid`, `--amount` are guesses)
+### Verify against your installed SDK/CLI
+- [ ] `python vanta_airdrop.py --schema` prints the `transfer_stake` schema and confirms `dest_coldkey_ss58`, `hotkey_ss58`, `origin_netuid`, `dest_netuid`, `amount_alpha`
+- [ ] Bash only: `btcli tx transfer-stake --help` confirms `--dest` vs `--dest-coldkey` in the `CMD` array
 
 ### Wallet and funds
-- [ ] `VALIDATOR_HOTKEY` is the hotkey your SN8 stake is actually on (`btcli query` your stake)
-- [ ] SN8 stake on that hotkey ≥ CSV total (plus margin)
-- [ ] The stake is **unlocked** (recipients can reject locked alpha)
+- [ ] `VALIDATOR_HOTKEY` is the hotkey your SN8 stake is actually on
+- [ ] SN8 stake on that hotkey is strictly greater than CSV total (v431+ `transfer_stake` is strict and does not shrink oversize amounts after alpha-paid fees — leave dust/margin)
+- [ ] The stake is **unlocked** (recipients reject locked alpha by default with `AccountRejectsLockedAlpha`)
 - [ ] Coldkey has free TAO for fees: roughly per-tx fee (from the dry-run plan) × number of recipients
 - [ ] `BT_WALLET_PASSWORD` works unattended, and the run doesn't hang on a password prompt
 
 ### Test before the full list
-- [ ] Dry run completes for the whole CSV, with no `ERROR` rows and sensible fees in the plans
+- [ ] Dry run completes for the whole CSV, with no `FAIL` rows and sensible fees in the plans
 - [ ] Live run to **one address you control** succeeds, and the stake appears on SN8 under that coldkey on an explorer
 - [ ] Re-running the same one-line CSV **skips** it (the resume logic works)
 - [ ] Ideally: a full run on testnet (`BT_NETWORK=test`) with a small list
 
 ### Your list
-- [ ] Every address is ss58 (`5…`). No `0x`/EVM addresses
+- [ ] Every address is valid SS58 (`5…`). No `0x`/EVM addresses
 - [ ] No duplicates (the script aborts if there are any)
 - [ ] Amounts are in alpha units, not TAO or rao
 - [ ] `--max-total` is set to the exact total you intend to send
 
 ### During and after the run
-- [ ] Keep the machine awake and online, and don't run two copies at once (no locking between runs)
+- [ ] Keep the machine awake and online (a `.lock` file prevents two concurrent runs on the same log)
 - [ ] Review every `FAIL` and `ERROR` row afterwards
 - [ ] For `ERROR` rows: check on an explorer whether it landed **before** deleting the row to retry
-- [ ] Keep `airdrop_log.csv` as your record of payouts
+- [ ] Keep the log CSV (`<recipients>_log.csv`) as your record of payouts
 
 ## Setup
 
@@ -78,16 +74,11 @@ export BT_WALLET_PASSWORD=...            # if the coldkey is encrypted
 export BT_NETWORK=finney                 # optional, default finney
 ```
 
-## Step 1: confirm the field names (required)
-
-The intent field names in the script are best guesses. Print the real schema:
+## Step 1: verify the schema (optional sanity check)
 
 ```bash
 python vanta_airdrop.py --schema
 ```
-
-Edit the `FIELD` dict at the top of `vanta_airdrop.py` to match. If the SDK class name differs from
-`bt.TransferStake`, fix that too (it is only used in dry-run mode).
 
 ## Step 2: dry run
 
@@ -95,7 +86,7 @@ Edit the `FIELD` dict at the top of `vanta_airdrop.py` to match. If the SDK clas
 python vanta_airdrop.py recipients.csv --max-total 1000
 ```
 
-This calls `sub.plan()` for each recipient and sends nothing. It shows fees, effects and warnings.
+This runs an on-chain preflight check (SN8 stake, lock floor, free TAO) and calls `sub.plan()` for each recipient without submitting anything.
 
 ## Step 3: test with one address
 
@@ -113,46 +104,46 @@ Options:
 |---|---|---|
 | `--live` | off | Actually sign and submit |
 | `--max-total N` | none | Abort if the CSV sums to more than N alpha |
-| `--delay S` | 6 | Seconds between transactions |
+| `--max-fee-tao T` | 0.05 | Per-tx `bt.Policy` fee ceiling in TAO |
+| `--delay S` | 2.0 | Seconds between transactions |
+| `--log PATH` | `<csv>_log.csv` | Path to the resumable payout log |
+| `--skip-preflight` | off | Skip on-chain stake/lock/TAO preflight check |
 | `--schema` | | Print the `transfer_stake` schema and exit |
 
 ## The log and re-runs
 
-Every result is appended to `airdrop_log.csv` (`address,amount,status,timestamp,detail`).
+Every result is appended to `<csv_stem>_log.csv` (or `--log PATH`) as `address,amount,status,timestamp,detail`.
 
 | Status | Meaning | On re-run |
 |---|---|---|
-| `OK` | Sent, with an explorer link | Skipped |
-| `FAIL` | Chain rejected it (error code + remediation) | Retried |
-| `ERROR` | Exception. **The transaction may have landed** | Skipped. Check on an explorer, delete the row to retry |
-| `INVALID` | Not an ss58 address | Retried (fix the CSV) |
+| `OK` | Sent, with extrinsic ID and explorer link | Skipped |
+| `FAIL` | Chain or policy rejected it (error code + remediation) | Retried |
+| `ERROR` | Exception in live mode. **The transaction may have landed** | Skipped. Check on an explorer, delete the row to retry |
+| `INVALID` | Failed SS58 checksum check | Retried (fix the CSV) |
 | `DRYRUN` | Planned only | Ignored |
 
 The run stops automatically on `INSUFFICIENT_BALANCE` and backs off on `RATE_LIMITED`.
 
 ## Safety notes
 
-- The connection uses `bt.Policy(allowed_netuids=[8])`, so it cannot touch other subnets.
-- `Policy` caps **TAO** spend, not alpha. Use `--max-total` to cap the alpha sent.
-- Recipients who enabled `set-reject-staking-hotkey-growth` or `set-reject-locked-alpha` may refuse the
-  transfer. Those show up as `FAIL`.
+- The connection uses `bt.Policy(allowed_netuids=[8], max_fee_tao=...)`, so it cannot touch other subnets or exceed the per-tx fee ceiling.
+- `Policy` caps **TAO** spend/fees, not alpha. Use `--max-total` to cap the alpha sent.
+- Recipients who enabled `set-reject-staking-hotkey-growth` (or if you send locked alpha without their opt-in via `set-reject-locked-alpha`) may refuse the transfer. Those show up as `FAIL`.
 - `0x` / EVM addresses are not supported. They need a different path (`btcli evm`).
 - Keep `BT_WALLET_PASSWORD` out of shell history and committed files.
 
 ## Atomic alternative
 
-The chain also has `utility.batch` (`btcli tx batch`), which sends many intents in one all-or-nothing
-transaction. These scripts deliberately send one transaction per recipient instead, so a single bad
-address doesn't block everyone else.
+The chain also has `utility.batch` (`bt.Batch` / `btcli tx batch`), which sends many intents in one all-or-nothing transaction. These scripts deliberately send one transaction per recipient instead, so a single bad address doesn't block everyone else.
 
 ## Bash version
 
 ```bash
-VALIDATOR_HOTKEY=5H... BT_WALLET=my_coldkey ./vanta_airdrop.sh recipients.csv          # dry run
-LIVE=1 VALIDATOR_HOTKEY=5H... BT_WALLET=my_coldkey ./vanta_airdrop.sh recipients.csv   # live
+VALIDATOR_HOTKEY=5H... BT_WALLET=my_coldkey ./vanta_airdrop.sh recipients.csv                        # dry run
+LIVE=1 MAX_TOTAL=1000 VALIDATOR_HOTKEY=5H... BT_WALLET=my_coldkey ./vanta_airdrop.sh recipients.csv  # live
 ```
 
-Check `btcli tx transfer_stake --help` and fix the flag names in its `CMD` array first.
+Check `btcli tx transfer-stake --help` first to confirm `--dest` vs `--dest-coldkey` in its `CMD` array.
 
 ## Disclaimer
 
